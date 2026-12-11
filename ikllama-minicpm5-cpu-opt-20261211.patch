@@ -1,0 +1,318 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index c8ed260..08052ca 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -697,6 +697,84 @@ static struct ggml_backend_buffer_i cpu_backend_buffer_i_from_ptr = {
+     /* .reset           = */ NULL,
+ };
+ 
++#if defined(__gnu_linux__)
++#include <pthread.h>
++#include <sched.h>
++#include <sys/mman.h>
++#include <algorithm>
++#include <cstdint>
++#include <fstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace {
++
++bool ggml_env_flag(const char * name) {
++    const char * e = getenv(name);
++    return e && e[0] == '1';
++}
++
++std::vector<int> ggml_parse_cpulist(const std::string & s) {
++    std::vector<int> cpus;
++    size_t i = 0;
++    while (i < s.size()) {
++        if (!isdigit(s[i])) { ++i; continue; }
++        int a = atoi(s.c_str() + i);
++        while (i < s.size() && isdigit(s[i])) ++i;
++        int b = a;
++        if (i < s.size() && s[i] == '-') {
++            ++i;
++            b = atoi(s.c_str() + i);
++            while (i < s.size() && isdigit(s[i])) ++i;
++        }
++        for (int c = a; c <= b; ++c) cpus.push_back(c);
++    }
++    return cpus;
++}
++
++// First-touch a freshly allocated buffer with threads pinned round-robin to the
++// NUMA nodes. The kernel places each touched page on the touching thread's node,
++// so the buffer ends up interleaved across nodes without needing mbind(2) (which
++// is not permitted in some containers).
++void ggml_numa_interleave_touch(void * data, size_t size) {
++    std::vector<std::vector<int>> nodes;
++    for (int n = 0; n < 64; ++n) {
++        char path[128];
++        snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", n);
++        std::ifstream f(path);
++        if (!f) break;
++        std::string s;
++        std::getline(f, s);
++        auto cpus = ggml_parse_cpulist(s);
++        if (!cpus.empty()) nodes.push_back(cpus);
++    }
++    if (nodes.size() < 2) {
++        memset(data, 0, size);
++        return;
++    }
++    const size_t chunk = 2u<<20;
++    const int per_node = 4;
++    const int nth = (int)nodes.size()*per_node;
++    std::vector<std::thread> workers;
++    for (int i = 0; i < nth; ++i) {
++        workers.emplace_back([&, i]() {
++            const auto & cpus = nodes[i % nodes.size()];
++            cpu_set_t set;
++            CPU_ZERO(&set);
++            for (int c : cpus) CPU_SET(c, &set);
++            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
++            for (size_t off = (size_t)i*chunk; off < size; off += (size_t)nth*chunk) {
++                memset((char *)data + off, 0, std::min(chunk, size - off));
++            }
++        });
++    }
++    for (auto & w : workers) w.join();
++}
++
++} // namespace
++#endif
++
+ GGML_CALL static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+     return "CPU";
+ 
+@@ -711,6 +789,19 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
+         return NULL;
+     }
+ 
++#if defined(__gnu_linux__)
++    static const bool numa_interleave = ggml_env_flag("GGML_NUMA_INTERLEAVE");
++    static const bool hugepage = ggml_env_flag("GGML_HUGEPAGE");
++    if ((numa_interleave || hugepage) && size >= ((size_t)16<<20)) {
++        if (hugepage) {
++            uintptr_t p = ((uintptr_t)data + 4095) & ~(uintptr_t)4095;
++            size_t len = (size - (p - (uintptr_t)data)) & ~(size_t)4095;
++            if (len > 0) madvise((void *)p, len, MADV_HUGEPAGE);
++        }
++        if (numa_interleave) ggml_numa_interleave_touch(data, size);
++    }
++#endif
++
+     return ggml_backend_buffer_init(buft, cpu_backend_buffer_i, data, size);
+ }
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 1beaaa1..133b65d 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -31673,6 +31673,140 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
+     return cplan;
+ }
+ 
++// ---- lightweight per-node profiling, enabled with GGML_PROFILE=1 ----
++#define GGML_PROF_MAX_ENTRIES 8192
++typedef struct {
++    char    name[80];
++    int     op;
++    int64_t time_us;
++    int64_t calls;
++} ggml_prof_entry;
++
++static ggml_prof_entry g_ggml_prof[GGML_PROF_MAX_ENTRIES];
++static int             g_ggml_prof_n = 0;
++static int             g_ggml_prof_enabled = -1;
++static int64_t         g_ggml_barrier_us = 0;
++
++static int ggml_prof_compare(const void * a, const void * b) {
++    const ggml_prof_entry * ea = *(const ggml_prof_entry * const *) a;
++    const ggml_prof_entry * eb = *(const ggml_prof_entry * const *) b;
++    return (ea->time_us < eb->time_us) - (ea->time_us > eb->time_us);
++}
++
++static void ggml_prof_print(void) {
++    if (g_ggml_prof_n == 0) return;
++    int64_t op_time[GGML_OP_COUNT]  = {0};
++    int64_t op_calls[GGML_OP_COUNT] = {0};
++    int64_t total = 0;
++    for (int i = 0; i < g_ggml_prof_n; i++) {
++        op_time[g_ggml_prof[i].op]  += g_ggml_prof[i].time_us;
++        op_calls[g_ggml_prof[i].op] += g_ggml_prof[i].calls;
++        total += g_ggml_prof[i].time_us;
++    }
++    fprintf(stderr, "\n================ GGML PROFILE (total %.3f s, barrier(ith0) %.3f s = %.1f%%) ================\n",
++            total/1e6, g_ggml_barrier_us/1e6, 100.0*g_ggml_barrier_us/total);
++    fprintf(stderr, "%-26s %12s %10s %8s\n", "op", "time(ms)", "calls", "%");
++    while (1) {
++        int best = -1;
++        for (int op = 0; op < GGML_OP_COUNT; op++) {
++            if (op_time[op] <= 0) continue;
++            if (best < 0 || op_time[op] > op_time[best]) best = op;
++        }
++        if (best < 0) break;
++        fprintf(stderr, "%-26s %12.2f %10lld %7.1f%%\n", ggml_op_name(best), op_time[best]/1e3,
++                (long long)op_calls[best], 100.0*op_time[best]/total);
++        op_time[best] = 0;
++    }
++    ggml_prof_entry * ptrs[GGML_PROF_MAX_ENTRIES];
++    for (int i = 0; i < g_ggml_prof_n; i++) ptrs[i] = &g_ggml_prof[i];
++    qsort(ptrs, g_ggml_prof_n, sizeof(ptrs[0]), ggml_prof_compare);
++    fprintf(stderr, "\n%-42s %-20s %12s %10s\n", "node", "op", "time(ms)", "calls");
++    int nshow = MIN(g_ggml_prof_n, 40);
++    for (int i = 0; i < nshow; i++) {
++        fprintf(stderr, "%-42s %-20s %12.3f %10lld\n", ptrs[i]->name, ggml_op_name(ptrs[i]->op),
++                ptrs[i]->time_us/1e3, (long long)ptrs[i]->calls);
++    }
++    fprintf(stderr, "==========================================================\n");
++}
++
++static bool ggml_prof_on(void) {
++    if (g_ggml_prof_enabled < 0) {
++        const char * e = getenv("GGML_PROFILE");
++        g_ggml_prof_enabled = (e && e[0] == '1') ? 1 : 0;
++        if (g_ggml_prof_enabled) atexit(ggml_prof_print);
++    }
++    return g_ggml_prof_enabled == 1;
++}
++
++static void ggml_prof_add(const struct ggml_tensor * node, int64_t dt) {
++    if (node->op < 0 || node->op >= GGML_OP_COUNT) return;
++    const char * name = node->name[0] ? node->name : ggml_op_name(node->op);
++    for (int i = 0; i < g_ggml_prof_n; i++) {
++        if (g_ggml_prof[i].op == node->op && strcmp(g_ggml_prof[i].name, name) == 0) {
++            g_ggml_prof[i].time_us += dt;
++            g_ggml_prof[i].calls++;
++            return;
++        }
++    }
++    if (g_ggml_prof_n >= GGML_PROF_MAX_ENTRIES) return;
++    ggml_prof_entry * e = &g_ggml_prof[g_ggml_prof_n++];
++    snprintf(e->name, sizeof(e->name), "%s", name);
++    e->op = node->op;
++    e->time_us = dt;
++    e->calls = 1;
++}
++// ---- end profiling ----
++
++// Tiny ops are cheaper to run on thread 0 alone than to split across the team
++// and pay a full 40-thread barrier afterwards. Only ops that (a) do not use
++// params->shared, (b) do not index params->wdata by ith in a conflicting way,
++// and (c) never advance the node index inside ggml_compute_forward are allowed
++// (i.e. no UNARY/ARGSORT/SCALE, which can be part of fused sequences).
++static bool ggml_tiny_replicable(const struct ggml_tensor * node) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char * e = getenv("GGML_TINY_REPLICA");
++        enabled = (e && e[0] == '0') ? 0 : 1;
++    }
++    if (!enabled) return false;
++    int64_t work = ggml_nelements(node);
++    // for SUM_ROWS the work is proportional to the (much larger) source
++    if (node->op == GGML_OP_SUM_ROWS && node->src[0]) {
++        work = ggml_nelements(node->src[0]);
++    }
++    if (work > 16384) return false;
++    // optional bisect aid: GGML_TINY_OPS="add,rms,rope,sum,getrows,mma,fmu"
++    static unsigned mask = 0;
++    static bool mask_init = false;
++    if (!mask_init) {
++        const char * e = getenv("GGML_TINY_OPS");
++        mask = e ? 0u : 0xffu;
++        if (e) {
++            if (strstr(e, "add"))     mask |= 1u<<0;
++            if (strstr(e, "sum"))     mask |= 1u<<1;
++            if (strstr(e, "getrows")) mask |= 1u<<2;
++            if (strstr(e, "rms"))     mask |= 1u<<3;
++            if (strstr(e, "mma"))     mask |= 1u<<4;
++            if (strstr(e, "fmu"))     mask |= 1u<<5;
++            if (strstr(e, "rope"))    mask |= 1u<<6;
++        }
++        mask_init = true;
++    }
++    switch (node->op) {
++        case GGML_OP_ADD:            return mask & (1u<<0);
++        // SUM_ROWS can be fused with a following DIV and then advances the node
++        // index, so it must stay on the regular multi-threaded path
++        case GGML_OP_SUM_ROWS:       return false;
++        case GGML_OP_GET_ROWS:       return mask & (1u<<2);
++        case GGML_OP_FUSED_RMS_NORM: return mask & (1u<<3);
++        case GGML_OP_MUL_MULTI_ADD:  return mask & (1u<<4);
++        case GGML_OP_FUSED_MUL_UNARY:return mask & (1u<<5);
++        case GGML_OP_ROPE:           return mask & (1u<<6);
++        case GGML_OP_CPY:            return mask & (1u<<7);
++        default:                     return false;
++    }
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+ 
+@@ -31695,15 +31829,37 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     int64_t t_eval  = 0;
+ #endif
+ 
++    bool ggml_tiny_pending = false;
++
+     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+         if (ggml_is_noop(node)) continue;
+ 
++        const bool ggml_tiny = ggml_tiny_replicable(node);
++        if (ggml_tiny) {
++            // thread 0 runs tiny ops alone; the next multi-threaded op
++            // synchronizes before their results are consumed
++            ggml_tiny_pending = true;
++            if (state->ith != 0) continue;
++        } else if (ggml_tiny_pending) {
++            ggml_barrier(state->shared);
++            ggml_tiny_pending = false;
++        }
++
++        int64_t ggml_prof_t0 = 0;
++        if (state->ith == 0 && ggml_prof_on()) ggml_prof_t0 = ggml_time_us();
++
++        struct ggml_compute_params tparams = params;
++        if (ggml_tiny) {
++            tparams.ith = 0;
++            tparams.nth = 1;
++        }
++
+ #if IK_PRINT_TIMING
+         int64_t tim1 = ggml_time_us();
+ #endif
+-        node_n = ggml_compute_forward(&params, node, cgraph, node_n);
++        node_n = ggml_compute_forward(&tparams, node, cgraph, node_n);
+ #if IK_PRINT_TIMING
+         int64_t tim2 = ggml_time_us();
+         t_eval += tim2 - tim1;
+@@ -31713,12 +31869,23 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             state->shared->ec = GGML_STATUS_ABORTED;
+         }
+ 
+-        ggml_barrier(state->shared);
++        int64_t ggml_prof_bt0 = ggml_prof_t0 ? ggml_time_us() : 0;
++        if (!ggml_tiny) ggml_barrier(state->shared);
++
++        if (ggml_prof_t0) {
++            int64_t ggml_prof_t1 = ggml_time_us();
++            g_ggml_barrier_us += ggml_prof_t1 - ggml_prof_bt0;
++            ggml_prof_add(node, ggml_prof_t1 - ggml_prof_t0);
++        }
+ 
+         if (state->shared->ec != GGML_STATUS_SUCCESS) {
+             break;
+         }
+     }
++
++    // make sure the tiny ops run by thread 0 are visible to everyone
++    if (ggml_tiny_pending) ggml_barrier(state->shared);
++
+ #if IK_PRINT_TIMING
+     int64_t t_end = ggml_time_us();
+     if (state->ith == 0) printf("ggml_barrier(...): %d us\n", (int)(t_end - t_start - t_eval));

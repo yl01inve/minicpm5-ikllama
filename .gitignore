@@ -1,0 +1,10 @@
+# generated / large artifacts — do not commit
+ik_llama.cpp/
+build/
+models/
+logs/
+data/
+*.gguf
+*.log
+*.pid
+__pycache__/

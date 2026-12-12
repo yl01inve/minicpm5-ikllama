@@ -10,6 +10,7 @@
 #   ./oneclick.sh stop       # 停止 server
 #
 # 可用環境變數覆蓋：REPO_DIR PORT CTX UBATCH THREADS CPUSET JOBS MODEL_DIR PREBUILT_GGUF
+# MFlashKV 檔案後端：MFLASHKV_FILE=1（建置預設）、KV_FILE=/path/to/kv-prefix（執行期選用）
 set -euo pipefail
 
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +18,12 @@ REPO_DIR="${REPO_DIR:-$PKG_DIR/ik_llama.cpp}"
 REPO_URL="${REPO_URL:-https://github.com/ikawrakow/ik_llama.cpp.git}"
 COMMIT="${COMMIT:-40d4ad0}"
 PATCH_FILE="$PKG_DIR/ikllama-minicpm5-cpu-opt-20261211.patch"
+MFLASHKV_PATCH_FILE="$PKG_DIR/ikllama-mflashkv-file-20261212.patch"
+MFLASHKV_FILE="${MFLASHKV_FILE:-1}"
+MFLASHKV_DIR="${MFLASHKV_DIR:-$PKG_DIR/MFlashKV}"
+MFLASHKV_REPO_URL="${MFLASHKV_REPO_URL:-https://github.com/MiniMax-AI/MFlashKV.git}"
+MFLASHKV_COMMIT="${MFLASHKV_COMMIT:-bb41d635687cb3e2e5ae3ab09d13bcba4e5e1ae8}"
+KV_FILE="${KV_FILE:-}"
 
 MODEL_DIR="${MODEL_DIR:-$PKG_DIR/models}"
 MODEL_NAME="MiniCPM5-15B-A2.5B-IQ4_KS_R16-IMX"
@@ -35,10 +42,15 @@ CPUSET="${CPUSET:-0-39}"
 JOBS="${JOBS:-60}"
 LOG_DIR="$PKG_DIR/logs"
 
+case "$MFLASHKV_FILE" in
+  0|1) ;;
+  *) echo "ERROR: MFLASHKV_FILE must be 0 or 1"; exit 1 ;;
+esac
+
 say() { printf '\n=== %s ===\n' "$*"; }
 
 step_repo() {
-  say "1/4 repo + patch"
+  say "1/4 repo + patches"
   [ -f "$PATCH_FILE" ] || { echo "ERROR: patch not found: $PATCH_FILE"; echo "請一併拷貝 patch 檔（不要只拷 oneclick.sh）"; exit 1; }
   if [ ! -d "$REPO_DIR/.git" ]; then
     git clone "$REPO_URL" "$REPO_DIR"
@@ -53,16 +65,45 @@ step_repo() {
   else
     echo "WARNING: patch does not apply cleanly (tree modified?); continuing"
   fi
+  if [ "$MFLASHKV_FILE" = 1 ]; then
+    [ -f "$MFLASHKV_PATCH_FILE" ] || { echo "ERROR: patch not found: $MFLASHKV_PATCH_FILE"; exit 1; }
+    if git apply --check "$MFLASHKV_PATCH_FILE" 2>/dev/null; then
+      git apply "$MFLASHKV_PATCH_FILE"
+      echo "MFlashKV file-backend patch applied"
+    elif git apply --reverse --check "$MFLASHKV_PATCH_FILE" 2>/dev/null; then
+      echo "MFlashKV file-backend patch already applied, skip"
+    else
+      echo "ERROR: MFlashKV file-backend patch does not apply cleanly"
+      exit 1
+    fi
+    if [ ! -d "$MFLASHKV_DIR/.git" ]; then
+      git clone "$MFLASHKV_REPO_URL" "$MFLASHKV_DIR"
+    fi
+    git -C "$MFLASHKV_DIR" checkout -q "$MFLASHKV_COMMIT"
+    [ -f "$MFLASHKV_DIR/include/mflashkv/batch.hpp" ] || {
+      echo "ERROR: MFlashKV header not found in $MFLASHKV_DIR"; exit 1;
+    }
+  fi
 }
 
 step_build() {
   say "2/4 build"
   cd "$REPO_DIR"
+  local mflashkv_cmake=OFF
+  local targets=(llama-server llama-cli llama-bench llama-quantize llama-perplexity llama-imatrix)
+  if [ "$MFLASHKV_FILE" = 1 ]; then
+    mflashkv_cmake=ON
+    targets+=(test-mflashkv-file)
+  fi
   cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=ON -DGGML_AVX512=ON -DGGML_AVX512_VBMI=ON \
-    -DGGML_AVX512_VNNI=ON -DGGML_AVX512_BF16=ON -DLLAMA_CURL=OFF
-  cmake --build build --config Release -j "$JOBS" \
-    --target llama-server llama-cli llama-bench llama-quantize llama-perplexity llama-imatrix
+    -DGGML_AVX512_VNNI=ON -DGGML_AVX512_BF16=ON -DLLAMA_CURL=OFF \
+    -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=ON \
+    -DLLAMA_MFLASHKV_FILE="$mflashkv_cmake" -DMFLASHKV_DIR="$MFLASHKV_DIR"
+  cmake --build build --config Release -j "$JOBS" --target "${targets[@]}"
+  if [ "$MFLASHKV_FILE" = 1 ]; then
+    ctest --test-dir build -R '^test-mflashkv-file$' --output-on-failure
+  fi
 }
 
 # 從 wikitext-2 小語料現場計算 imatrix（不上傳任何大檔/黑箱檔）
@@ -121,7 +162,13 @@ step_serve() {
     return
   fi
   cd "$REPO_DIR"
-  GGML_NUMA_INTERLEAVE=1 GGML_TINY_REPLICA=1 \
+  local kv_file_env=()
+  if [ -n "$KV_FILE" ]; then
+    [ "$MFLASHKV_FILE" = 1 ] || { echo "ERROR: KV_FILE requires MFLASHKV_FILE=1 at build time"; exit 1; }
+    mkdir -p "$(dirname "$KV_FILE")"
+    kv_file_env=("LLAMA_KV_FILE=$KV_FILE")
+  fi
+  env GGML_NUMA_INTERLEAVE=1 GGML_TINY_REPLICA=1 "${kv_file_env[@]}" \
   taskset -c "$CPUSET" ./build/bin/llama-server \
     -m "$MODEL_FILE" -t "$THREADS" -ub "$UBATCH" -c "$CTX" -fa 1 --no-mmap \
     -ctk q8_0 -ctv q8_0 --jinja --port "$PORT" \
@@ -153,7 +200,13 @@ print("pp t/s %.1f, tg t/s %.1f" % (t.get("prompt_per_second",0), t.get("predict
 step_bench() {
   say "bench"
   cd "$REPO_DIR"
-  GGML_NUMA_INTERLEAVE=1 GGML_TINY_REPLICA=1 \
+  local kv_file_env=()
+  if [ -n "$KV_FILE" ]; then
+    [ "$MFLASHKV_FILE" = 1 ] || { echo "ERROR: KV_FILE requires MFLASHKV_FILE=1 at build time"; exit 1; }
+    mkdir -p "$(dirname "$KV_FILE")"
+    kv_file_env=("LLAMA_KV_FILE=$KV_FILE")
+  fi
+  env GGML_NUMA_INTERLEAVE=1 GGML_TINY_REPLICA=1 "${kv_file_env[@]}" \
   taskset -c "$CPUSET" ./build/bin/llama-bench \
     -m "$MODEL_FILE" -fa 1 -mmp 0 -t "$THREADS" -ub "$UBATCH" \
     -ctk q8_0 -ctv q8_0 -p 512,2048 -n 128 -r 3

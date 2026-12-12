@@ -1,5 +1,6 @@
 # generated / large artifacts — do not commit
 ik_llama.cpp/
+MFlashKV/
 build/
 models/
 logs/

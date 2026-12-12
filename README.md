@@ -41,17 +41,23 @@
 
 ### 手動（等同 oneclick.sh 的步驟）
 ```bash
-# 1) 原始碼 + patch
+# 1) 原始碼 + patches
 git clone https://github.com/ikawrakow/ik_llama.cpp.git
+git clone https://github.com/MiniMax-AI/MFlashKV.git
+(cd MFlashKV && git checkout bb41d635687cb3e2e5ae3ab09d13bcba4e5e1ae8)
 cd ik_llama.cpp && git checkout 40d4ad0
 git apply ../ikllama-minicpm5-cpu-opt-20261211.patch
+git apply ../ikllama-mflashkv-file-20261212.patch
 
-# 2) 編譯
+# 2) 編譯（MFlashKV file backend 不需要 CUDA；LLAMA_MFLASHKV_FILE=OFF 可關閉）
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
   -DGGML_NATIVE=ON -DGGML_AVX512=ON -DGGML_AVX512_VBMI=ON \
-  -DGGML_AVX512_VNNI=ON -DGGML_AVX512_BF16=ON -DLLAMA_CURL=OFF
+  -DGGML_AVX512_VNNI=ON -DGGML_AVX512_BF16=ON -DLLAMA_CURL=OFF \
+  -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=ON \
+  -DLLAMA_MFLASHKV_FILE=ON -DMFLASHKV_DIR="$PWD/../MFlashKV"
 cmake --build build --config Release -j 60 \
-  --target llama-server llama-cli llama-bench llama-quantize llama-perplexity llama-imatrix
+  --target llama-server llama-cli llama-bench llama-quantize llama-perplexity llama-imatrix test-mflashkv-file
+ctest --test-dir build -R '^test-mflashkv-file$' --output-on-failure
 
 # 3) 模型：BF16（~30GB）→ imatrix（~5 分鐘）→ 量化（~1–2 分鐘）
 curl -L -C - -o BF16.gguf "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-BF16.gguf"
@@ -71,10 +77,39 @@ taskset -c 0-39 ./build/bin/llama-server \
   -ctk q8_0 -ctv q8_0 --jinja --port 8080
 ```
 
-### patch 內容（針對本機，2 檔 +260 行）
+### 原 CPU patch 內容（針對本機，2 檔 +260 行）
 1. **tiny-op 排程**（預設開，`GGML_TINY_REPLICA=0` 關閉）：小 op 由第 0 執行緒單獨執行、連續小 op 不 barrier → ADD −85%、RMS −59%、ROPE −55%
 2. **`GGML_NUMA_INTERLEAVE=1`**：以 node-pinned 執行緒 2MB 交錯 first-touch，讓權重頁交錯落在兩個 NUMA node（繞過被禁的 mbind）→ decode +8~10%
 3. 選配：`GGML_HUGEPAGE=1`（MADV_HUGEPAGE）、`GGML_PROFILE=1`（per-node 計時分析）
+
+### MFlashKV 適配：一般檔案-backed KV（選配）
+
+第二個 patch `ikllama-mflashkv-file-20261212.patch` 引入 MFlashKV 的 4 KiB block 佈局，但**不使用 block device**。純 CPU KV buffer 可改由一般檔案的共享 `mmap` 承載，attention、K/V 量化型別與 cell 管理完全不變，由 OS page cache 與換頁機制處理實際 I/O。
+
+```bash
+# oneclick 預設編入支援，但必須指定 KV_FILE 才會在執行期啟用
+KV_FILE="$PWD/data/kv/minicpm5" CTX=32768 ./oneclick.sh serve
+KV_FILE="$PWD/data/kv/bench" ./oneclick.sh bench
+
+# 不編入此功能，也不需要 clone MFlashKV
+MFLASHKV_FILE=0 ./oneclick.sh build
+```
+
+- `KV_FILE` 是前綴；程式用 `mkstemp` 建立 `<prefix>.XXXXXX` 全零一般檔（支援 sparse 的檔案系統上初始為稀疏），每個 KV tensor 的起始位址及 buffer 容量均以 4 KiB 對齊。正常釋放時會刪除自己的暫存檔；異常終止後可清理該前綴留下的檔案。
+- **不會開啟或寫入任何 block device（包含 NVMe、loop device），也不會載入 MFlashKV target/kernel module，不需要 CUDA、Hopper、DOCA 或 root。**
+- 只支援 CPU-only inference（KV 未 offload 到 GPU）。這是針對本 repo 純 CPU 路徑的 file backend，不是上游 MFlashKV 的 GPU→NVMe 直接 I/O 資料路徑。
+- 檔案大小約等於完整 KV cache，會隨實際寫入占用空間；請確認所在檔案系統容量。它可減少常駐匿名 RAM 需求，但超出 RAM 後速度取決於儲存與 page cache，**不保證加速**。
+- `test-mflashkv-file` 驗證一般檔、tensor/buffer 的 4 KiB 對齊、tensor set/get、映射內容落入檔案、clear 與清理。
+
+### 16K benchmark：MFlashKV file-backed vs RAM KV（單次）
+
+| 測試 | RAM KV | MFlashKV file | delta |
+|---|---:|---:|---:|
+| pp16384 | 115.60 t/s | 281.02 t/s | **+143.0%** |
+| tg128@pp16256（總 ctx=16384） | 36.36 t/s | 39.38 t/s | **+8.3%** |
+| tg128@pp16384（總 ctx=16512） | 39.68 t/s | 40.29 t/s | **+1.5%** |
+
+設定：MiniCPM5-15B-A2.5B IQ4_KS_R16、CPU t40、ub4096、KV q8_0、FA on、no-mmap、單次測試。
 
 ## 比較數據（基準機實測）
 
@@ -120,9 +155,12 @@ PORT=8090 CTX=32768 ./oneclick.sh serve           # port / context
 REPO_DIR=/path/to/ik_llama.cpp ./oneclick.sh all  # reuse 既有 checkout
 THREADS=40 CPUSET=0-39 UBATCH=4096 JOBS=60 ./oneclick.sh build
 PREBUILT_GGUF=/path/to/xxx.gguf ./oneclick.sh model   # 跳過下載與量化
+KV_FILE=/fast-file-system/kv/mcp5 CTX=32768 ./oneclick.sh serve  # 一般檔案-backed KV
+MFLASHKV_FILE=0 ./oneclick.sh build                    # 完全停用 MFlashKV 適配
 ```
 
 ## 來源與授權
-- 推理框架：[ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp)（commit `40d4ad0`）＋本 repo 的 patch
+- 推理框架：[ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp)（commit `40d4ad0`）＋本 repo 的 patches
+- KV block 佈局：[MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)（commit `bb41d635687cb3e2e5ae3ab09d13bcba4e5e1ae8`，MIT）；沿用其公開 `batch.hpp` 的 4 KiB block contract，實際儲存為一般檔案 `mmap`
 - 模型權重：[openbmb/MiniCPM5-15B-A2.5B-GGUF](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF)（BF16）
 - imatrix 語料：wikitext-2-raw-v1（`ggml-org/ci`）

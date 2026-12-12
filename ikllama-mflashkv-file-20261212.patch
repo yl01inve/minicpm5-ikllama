@@ -1,0 +1,541 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8eea1d54..c1b748ca 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -83,6 +83,16 @@ option(LLAMA_BUILD_SERVER   "llama: build server example" ${LLAMA_STANDALONE})
+ # 3rd party libs
+ option(LLAMA_CURL "llama: use libcurl to download model from an URL" OFF)
+ option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured output in common utils" OFF)
++option(LLAMA_MFLASHKV_FILE "llama: enable regular-file-backed CPU KV storage using MFlashKV's 4 KiB layout" OFF)
++set(MFLASHKV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../MFlashKV" CACHE PATH "Path to the MiniMax MFlashKV checkout")
++if (LLAMA_MFLASHKV_FILE)
++    if (NOT UNIX)
++        message(FATAL_ERROR "LLAMA_MFLASHKV_FILE currently requires POSIX mmap and regular files")
++    endif()
++    if (NOT EXISTS "${MFLASHKV_DIR}/include/mflashkv/batch.hpp")
++        message(FATAL_ERROR "MFLASHKV_DIR must contain include/mflashkv/batch.hpp (got: ${MFLASHKV_DIR})")
++    endif()
++endif()
+ 
+ # Required for relocatable CMake package
+ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 12902205..90205664 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -153,6 +153,12 @@ add_library(llama
+             graphs/build_spark2_5.cpp
+             )
+ 
++if (LLAMA_MFLASHKV_FILE)
++    target_sources(llama PRIVATE llama-mflashkv-file.h llama-mflashkv-file.cpp)
++    target_compile_definitions(llama PRIVATE LLAMA_MFLASHKV_FILE=1)
++    target_include_directories(llama PRIVATE "${MFLASHKV_DIR}/include")
++endif()
++
+ target_include_directories(llama PUBLIC . ../include)
+ target_include_directories(llama PRIVATE ../ggml/src)
+ target_compile_features   (llama PUBLIC cxx_std_17)
+diff --git a/src/llama-mflashkv-file.cpp b/src/llama-mflashkv-file.cpp
+new file mode 100644
+index 00000000..662dcb05
+--- /dev/null
++++ b/src/llama-mflashkv-file.cpp
+@@ -0,0 +1,246 @@
++#include "llama-mflashkv-file.h"
++
++#include "llama-impl.h"
++#include "ggml-alloc.h"
++#include "ggml-backend-impl.h"
++
++#include <mflashkv/batch.hpp>
++
++#include <algorithm>
++#include <cerrno>
++#include <climits>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace {
++
++static_assert(mflashkv::kBlockBytes == 4096, "the file backend uses MFlashKV's 4 KiB block layout");
++
++struct llama_mflashkv_file_buffer {
++    int fd = -1;
++    void * data = MAP_FAILED;
++    size_t size = 0;
++    std::string path;
++
++    ~llama_mflashkv_file_buffer() {
++        const int saved_errno = errno;
++        if (data != MAP_FAILED) {
++            munmap(data, size);
++        }
++        if (fd >= 0) {
++            close(fd);
++        }
++        if (!path.empty()) {
++            unlink(path.c_str());
++        }
++        errno = saved_errno;
++    }
++};
++
++llama_mflashkv_file_buffer * file_context(ggml_backend_buffer_t buffer) {
++    return static_cast<llama_mflashkv_file_buffer *>(buffer->context);
++}
++
++const char * file_buffer_get_name(ggml_backend_buffer_t buffer) {
++    return "MFlashKV_FILE";
++
++    GGML_UNUSED(buffer);
++}
++
++void file_buffer_free(ggml_backend_buffer_t buffer) {
++    delete file_context(buffer);
++    buffer->context = nullptr;
++}
++
++void * file_buffer_get_base(ggml_backend_buffer_t buffer) {
++    return file_context(buffer)->data;
++}
++
++void file_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
++        uint8_t value, size_t offset, size_t size) {
++    memset(static_cast<char *>(tensor->data) + offset, value, size);
++
++    GGML_UNUSED(buffer);
++}
++
++void file_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
++        const void * data, size_t offset, size_t size) {
++    memcpy(static_cast<char *>(tensor->data) + offset, data, size);
++
++    GGML_UNUSED(buffer);
++}
++
++void file_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
++        void * data, size_t offset, size_t size) {
++    memcpy(data, static_cast<const char *>(tensor->data) + offset, size);
++
++    GGML_UNUSED(buffer);
++}
++
++bool file_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
++    if (ggml_backend_buffer_is_host(src->buffer)) {
++        memcpy(dst->data, src->data, ggml_nbytes(src));
++        return true;
++    }
++    return false;
++
++    GGML_UNUSED(buffer);
++}
++
++void file_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
++    auto * ctx = file_context(buffer);
++    memset(ctx->data, value, ctx->size);
++}
++
++ggml_backend_buffer_i file_buffer_interface = {
++    /* .get_name      = */ file_buffer_get_name,
++    /* .free_buffer   = */ file_buffer_free,
++    /* .get_base      = */ file_buffer_get_base,
++    /* .init_tensor   = */ nullptr,
++    /* .memset_tensor = */ file_buffer_memset_tensor,
++    /* .set_tensor    = */ file_buffer_set_tensor,
++    /* .get_tensor    = */ file_buffer_get_tensor,
++    /* .cpy_tensor    = */ file_buffer_cpy_tensor,
++    /* .clear         = */ file_buffer_clear,
++    /* .reset         = */ nullptr,
++};
++
++bool checked_add_size(size_t & total, size_t value) {
++    if (value > SIZE_MAX - total) {
++        return false;
++    }
++    total += value;
++    return true;
++}
++
++std::unique_ptr<llama_mflashkv_file_buffer> open_file_mapping(
++        const std::string & path_prefix, size_t tensor_bytes) {
++    if (path_prefix.empty() || tensor_bytes == 0 ||
++            tensor_bytes > SIZE_MAX - (mflashkv::kBlockBytes - 1)) {
++        errno = EINVAL;
++        return nullptr;
++    }
++
++    const size_t mapped_bytes = GGML_PAD(tensor_bytes, mflashkv::kBlockBytes);
++    if (mapped_bytes > static_cast<size_t>(std::numeric_limits<off_t>::max())) {
++        errno = EFBIG;
++        return nullptr;
++    }
++
++    // Always create a new regular file. Never truncate an existing path and
++    // never accept a device, symlink or other non-regular file as backing.
++    std::string path_template = path_prefix + ".XXXXXX";
++    std::vector<char> path(path_template.begin(), path_template.end());
++    path.push_back('\0');
++
++    auto result = std::make_unique<llama_mflashkv_file_buffer>();
++    result->fd = mkstemp(path.data());
++    if (result->fd < 0) {
++        return nullptr;
++    }
++    result->path = path.data();
++    result->size = mapped_bytes;
++
++    const int fd_flags = fcntl(result->fd, F_GETFD);
++    if (fd_flags < 0 || fcntl(result->fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) {
++        return nullptr;
++    }
++
++    struct stat st;
++    if (fstat(result->fd, &st) < 0) {
++        return nullptr;
++    }
++    if (!S_ISREG(st.st_mode)) {
++        errno = EINVAL;
++        return nullptr;
++    }
++    if (ftruncate(result->fd, static_cast<off_t>(mapped_bytes)) < 0) {
++        return nullptr;
++    }
++
++    result->data = mmap(nullptr, mapped_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, result->fd, 0);
++    if (result->data == MAP_FAILED) {
++        return nullptr;
++    }
++
++    return result;
++}
++
++} // namespace
++
++ggml_backend_buffer_t llama_mflashkv_file_alloc_ctx_tensors(
++        ggml_context * ctx, ggml_backend_buffer_type_t buft, const std::string & path_prefix) {
++    if (ctx == nullptr || buft != ggml_backend_cpu_buffer_type()) {
++        LLAMA_LOG_ERROR("%s: file-backed KV requires the ordinary CPU buffer type\n", __func__);
++        return nullptr;
++    }
++    if (!ggml_get_no_alloc(ctx)) {
++        LLAMA_LOG_ERROR("%s: tensor context must use no_alloc\n", __func__);
++        return nullptr;
++    }
++
++    // Keep every tensor at an independent 4 KiB file-block boundary while
++    // retaining the CPU backend's minimum alignment requirements.
++    const size_t alignment = std::max(ggml_backend_buft_get_alignment(buft),
++            static_cast<size_t>(mflashkv::kBlockBytes));
++    size_t tensor_bytes = 0;
++    for (auto * tensor = ggml_get_first_tensor(ctx); tensor != nullptr;
++            tensor = ggml_get_next_tensor(ctx, tensor)) {
++        if (tensor->data != nullptr || tensor->view_src != nullptr) {
++            continue;
++        }
++        const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, tensor);
++        if (alloc_size > SIZE_MAX - (alignment - 1) ||
++                !checked_add_size(tensor_bytes, GGML_PAD(alloc_size, alignment))) {
++            LLAMA_LOG_ERROR("%s: KV buffer size overflows size_t\n", __func__);
++            return nullptr;
++        }
++    }
++    if (tensor_bytes == 0) {
++        LLAMA_LOG_ERROR("%s: no tensors require allocation\n", __func__);
++        return nullptr;
++    }
++
++    auto file = open_file_mapping(path_prefix, tensor_bytes);
++    if (!file) {
++        const int error = errno;
++        LLAMA_LOG_ERROR("%s: cannot create a regular file mapping from prefix '%s': %s\n",
++                __func__, path_prefix.c_str(), strerror(error));
++        return nullptr;
++    }
++
++    auto * buffer = ggml_backend_buffer_init(
++            buft, file_buffer_interface, file.get(), file->size);
++    auto tallocr = ggml_tallocr_new(buffer);
++    tallocr.alignment = alignment;
++    for (auto * tensor = ggml_get_first_tensor(ctx); tensor != nullptr;
++            tensor = ggml_get_next_tensor(ctx, tensor)) {
++        if (tensor->data == nullptr) {
++            if (tensor->view_src == nullptr) {
++                ggml_tallocr_alloc(&tallocr, tensor);
++            } else if (tensor->buffer == nullptr) {
++                ggml_backend_view_init(tensor);
++            }
++        } else if (tensor->view_src != nullptr && tensor->buffer == nullptr) {
++            ggml_backend_view_init(tensor);
++        }
++    }
++
++    LLAMA_LOG_INFO("%s: %s uses %s (%zu bytes, %zu x 4 KiB blocks)\n",
++            __func__, file->path.c_str(), ggml_backend_buffer_name(buffer),
++            file->size, file->size/mflashkv::kBlockBytes);
++
++    file.release(); // the buffer now owns and unlinks the mapping
++    return buffer;
++}
+diff --git a/src/llama-mflashkv-file.h b/src/llama-mflashkv-file.h
+new file mode 100644
+index 00000000..3ab3ad27
+--- /dev/null
++++ b/src/llama-mflashkv-file.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include "ggml.h"
++
++#include <string>
++
++// Allocate every tensor in ctx in one regular-file-backed CPU buffer. The
++// caller owns the returned buffer. The backing file is removed on buffer free.
++ggml_backend_buffer_t llama_mflashkv_file_alloc_ctx_tensors(
++        ggml_context * ctx, ggml_backend_buffer_type_t buft, const std::string & path_prefix);
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 62756830..4748b09b 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -30,6 +30,9 @@
+ #include "llama-dflash.h"
+ #include "llama-dsv4.h"
+ #include "llama-quantize.h"
++#ifdef LLAMA_MFLASHKV_FILE
++#include "llama-mflashkv-file.h"
++#endif
+ 
+ #include "unicode.h"
+ 
+@@ -1314,6 +1317,15 @@ static bool llama_kv_cache_init(
+     const llama_model & model = ctx->model;
+     const llama_cparams & cparams = ctx->cparams;
+ 
++    const char * kv_file_prefix = getenv("LLAMA_KV_FILE");
++    const bool use_kv_file = kv_file_prefix != nullptr && kv_file_prefix[0] != '\0';
++#ifndef LLAMA_MFLASHKV_FILE
++    if (use_kv_file) {
++        LLAMA_LOG_ERROR("%s: LLAMA_KV_FILE requires a build with -DLLAMA_MFLASHKV_FILE=ON\n", __func__);
++        return false;
++    }
++#endif
++
+     const struct llama_hparams & hparams = model.hparams;
+ 
+     const int64_t  n_layer = model.mtp ? hparams.n_layer
+@@ -1430,6 +1442,17 @@ static bool llama_kv_cache_init(
+         buft_layer_count[llama_default_buffer_type_cpu(true)] = n_layer;
+     }
+ 
++#ifdef LLAMA_MFLASHKV_FILE
++    if (use_kv_file) {
++        for (const auto & it : buft_layer_count) {
++            if (it.first != ggml_backend_cpu_buffer_type()) {
++                LLAMA_LOG_ERROR("%s: LLAMA_KV_FILE requires KV tensors on the ordinary CPU backend (GPU KV offload is unsupported)\n", __func__);
++                return false;
++            }
++        }
++    }
++#endif
++
+     // create a context for each buffer type
+     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+     for (auto & it : buft_layer_count) {
+@@ -1863,6 +1886,9 @@ static bool llama_kv_cache_init(
+     }
+ 
+     // allocate tensors and initialize the buffers to avoid NaNs in the padding
++#ifdef LLAMA_MFLASHKV_FILE
++    int kv_file_index = 0;
++#endif
+     for (auto it : ctx_map) {
+         ggml_backend_buffer_type_t buft = it.first;
+         ggml_context * ctx = it.second;
+@@ -1871,12 +1897,29 @@ static bool llama_kv_cache_init(
+             ++ntensor;
+         }
+         if (ntensor > 0) {
+-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++            ggml_backend_buffer_t buf = nullptr;
++#ifdef LLAMA_MFLASHKV_FILE
++            if (use_kv_file) {
++                std::string path = kv_file_prefix;
++                if (kv_file_index > 0) {
++                    path += "." + std::to_string(kv_file_index);
++                }
++                ++kv_file_index;
++                buf = llama_mflashkv_file_alloc_ctx_tensors(ctx, buft, path);
++            } else
++#endif
++            {
++                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++            }
+             if (!buf) {
+                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
+                 return false;
+             }
+-            ggml_backend_buffer_clear(buf, 0);
++            // A file mapping is newly-created, sparse and already zero-filled.
++            // Avoid dirtying every block just to reproduce the initial state.
++            if (!use_kv_file) {
++                ggml_backend_buffer_clear(buf, 0);
++            }
+             LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+             cache.bufs.push_back(buf);
+         }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b9d0ec49..fd670ff0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -128,6 +128,12 @@ llama_test(test-ngram-cache)
+ llama_build(test-mamba2.cpp)
+ llama_test(test-mamba2)
+ 
++if (LLAMA_MFLASHKV_FILE)
++    llama_build(test-mflashkv-file.cpp)
++    target_include_directories(test-mflashkv-file PRIVATE "${MFLASHKV_DIR}/include")
++    llama_test(test-mflashkv-file)
++endif()
++
+ # build test-tokenizer-0 target once and add many tests
+ add_executable(test-tokenizer-0 test-tokenizer-0.cpp)
+ target_link_libraries(test-tokenizer-0 PRIVATE common)
+diff --git a/tests/test-mflashkv-file.cpp b/tests/test-mflashkv-file.cpp
+new file mode 100644
+index 00000000..ab770a6e
+--- /dev/null
++++ b/tests/test-mflashkv-file.cpp
+@@ -0,0 +1,121 @@
++#include "../src/llama-mflashkv-file.h"
++
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml.h"
++
++#include <mflashkv/batch.hpp>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace fs = std::filesystem;
++
++#define CHECK(condition) do { \
++    if (!(condition)) { \
++        std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #condition); \
++        return 1; \
++    } \
++} while (0)
++
++static bool read_exact(int fd, void * data, size_t size) {
++    auto * out = static_cast<uint8_t *>(data);
++    size_t done = 0;
++    while (done < size) {
++        const ssize_t n = pread(fd, out + done, size - done, static_cast<off_t>(done));
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            return false;
++        }
++        done += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++int main() {
++    char directory_template[] = "/tmp/ik-mflashkv-file-XXXXXX";
++    const char * directory = mkdtemp(directory_template);
++    CHECK(directory != nullptr);
++
++    const std::string prefix = std::string(directory) + "/kv-cache";
++    ggml_init_params params = {
++        /* .mem_size   = */ 8*ggml_tensor_overhead(),
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    auto * ctx = ggml_init(params);
++    CHECK(ctx != nullptr);
++
++    auto * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, 128);
++    auto * v = ggml_new_tensor_1d(ctx, GGML_TYPE_Q8_0, 4096);
++    ggml_set_name(k, "cache_k_test");
++    ggml_set_name(v, "cache_v_test");
++
++    auto * buffer = llama_mflashkv_file_alloc_ctx_tensors(
++            ctx, ggml_backend_cpu_buffer_type(), prefix);
++    CHECK(buffer != nullptr);
++    CHECK(ggml_backend_buffer_is_host(buffer));
++    CHECK(ggml_backend_buffer_get_size(buffer) % mflashkv::kBlockBytes == 0);
++    CHECK(reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buffer)) %
++            ggml_backend_buffer_get_alignment(buffer) == 0);
++    CHECK(k->buffer == buffer && v->buffer == buffer);
++    CHECK(reinterpret_cast<uintptr_t>(k->data) % mflashkv::kBlockBytes == 0);
++    CHECK(reinterpret_cast<uintptr_t>(v->data) % mflashkv::kBlockBytes == 0);
++
++    // New mappings start as sparse zero-filled files without an eager memset.
++    const auto * bytes = static_cast<const uint8_t *>(ggml_backend_buffer_get_base(buffer));
++    CHECK(std::all_of(bytes, bytes + ggml_backend_buffer_get_size(buffer),
++            [](uint8_t value) { return value == 0; }));
++
++    std::vector<fs::path> files;
++    for (const auto & entry : fs::directory_iterator(directory)) {
++        files.push_back(entry.path());
++    }
++    CHECK(files.size() == 1);
++    CHECK(fs::is_regular_file(files.front()));
++    CHECK(fs::file_size(files.front()) == ggml_backend_buffer_get_size(buffer));
++    CHECK(files.front().filename().string().find("kv-cache.") == 0);
++
++    std::vector<uint8_t> input(ggml_nbytes(k));
++    for (size_t i = 0; i < input.size(); ++i) {
++        input[i] = static_cast<uint8_t>((i*37 + 11) & 0xff);
++    }
++    std::vector<uint8_t> output(input.size(), 0);
++    ggml_backend_tensor_set(k, input.data(), 0, input.size());
++    ggml_backend_tensor_get(k, output.data(), 0, output.size());
++    CHECK(input == output);
++
++    const int fd = open(files.front().c_str(), O_RDONLY | O_CLOEXEC);
++    CHECK(fd >= 0);
++    std::vector<uint8_t> from_file(input.size(), 0);
++    CHECK(read_exact(fd, from_file.data(), from_file.size()));
++    CHECK(close(fd) == 0);
++    CHECK(from_file == input);
++
++    // Explicit clears retain the normal CPU-buffer semantics.
++    ggml_backend_buffer_clear(buffer, 0);
++    std::fill(output.begin(), output.end(), 0xff);
++    ggml_backend_tensor_get(k, output.data(), 0, output.size());
++    CHECK(std::all_of(output.begin(), output.end(), [](uint8_t value) { return value == 0; }));
++
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    CHECK(fs::directory_iterator(directory) == fs::directory_iterator());
++    CHECK(fs::remove(directory));
++
++    std::printf("test-mflashkv-file: OK (regular file, 4 KiB layout, mmap I/O, cleanup)\n");
++    return 0;
++}

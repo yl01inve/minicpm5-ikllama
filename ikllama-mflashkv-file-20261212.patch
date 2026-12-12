@@ -38,10 +38,10 @@ index 12902205..90205664 100644
  target_compile_features   (llama PUBLIC cxx_std_17)
 diff --git a/src/llama-mflashkv-file.cpp b/src/llama-mflashkv-file.cpp
 new file mode 100644
-index 00000000..662dcb05
+index 00000000..5467e58a
 --- /dev/null
 +++ b/src/llama-mflashkv-file.cpp
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,277 @@
 +#include "llama-mflashkv-file.h"
 +
 +#include "llama-impl.h"
@@ -223,6 +223,37 @@ index 00000000..662dcb05
 +
 +} // namespace
 +
++bool llama_mflashkv_file_evict(ggml_backend_buffer_t buffer) {
++    if (buffer == nullptr || buffer->iface.get_name != file_buffer_get_name) {
++        return false;
++    }
++    auto * ctx = file_context(buffer);
++    if (ctx == nullptr || ctx->data == MAP_FAILED || ctx->fd < 0 || ctx->size == 0) {
++        return false;
++    }
++
++    // First make all dirty pages durable, then drop the process mappings and
++    // the page-cache pages. The next ubatch will fault the KV data back in from
++    // the backing file instead of reusing the cache.
++    if (msync(ctx->data, ctx->size, MS_SYNC) != 0) {
++        LLAMA_LOG_ERROR("%s: msync failed for '%s': %s\n", __func__,
++                ctx->path.c_str(), strerror(errno));
++        return false;
++    }
++    if (madvise(ctx->data, ctx->size, MADV_DONTNEED) != 0) {
++        LLAMA_LOG_ERROR("%s: madvise(MADV_DONTNEED) failed for '%s': %s\n", __func__,
++                ctx->path.c_str(), strerror(errno));
++        return false;
++    }
++    if (posix_fadvise(ctx->fd, 0, 0, POSIX_FADV_DONTNEED) != 0) {
++        LLAMA_LOG_ERROR("%s: posix_fadvise(POSIX_FADV_DONTNEED) failed for '%s': %s\n", __func__,
++                ctx->path.c_str(), strerror(errno));
++        return false;
++    }
++
++    return true;
++}
++
 +ggml_backend_buffer_t llama_mflashkv_file_alloc_ctx_tensors(
 +        ggml_context * ctx, ggml_backend_buffer_type_t buft, const std::string & path_prefix) {
 +    if (ctx == nullptr || buft != ggml_backend_cpu_buffer_type()) {
@@ -290,10 +321,10 @@ index 00000000..662dcb05
 +}
 diff --git a/src/llama-mflashkv-file.h b/src/llama-mflashkv-file.h
 new file mode 100644
-index 00000000..3ab3ad27
+index 00000000..bdc11815
 --- /dev/null
 +++ b/src/llama-mflashkv-file.h
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,17 @@
 +#pragma once
 +
 +#include "ggml-backend.h"
@@ -305,8 +336,14 @@ index 00000000..3ab3ad27
 +// caller owns the returned buffer. The backing file is removed on buffer free.
 +ggml_backend_buffer_t llama_mflashkv_file_alloc_ctx_tensors(
 +        ggml_context * ctx, ggml_backend_buffer_type_t buft, const std::string & path_prefix);
++
++// Flush a file-backed KV buffer to disk and evict its pages from the page
++// cache. Returns false if the buffer is not a file-backed KV buffer or if the
++// flush/eviction fails. This is used by LLAMA_KV_FILE_SSD=1 to force the next
++// ubatch to read its KV data from the backing SSD instead of the page cache.
++bool llama_mflashkv_file_evict(ggml_backend_buffer_t buffer);
 diff --git a/src/llama.cpp b/src/llama.cpp
-index 62756830..4748b09b 100644
+index 62756830..22861f9a 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -30,6 +30,9 @@
@@ -395,6 +432,34 @@ index 62756830..4748b09b 100644
              LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
              cache.bufs.push_back(buf);
          }
+@@ -8087,6 +8130,12 @@ static int llama_decode_internal(
+     const auto & hparams = model.hparams;
+     const auto & cparams = lctx.cparams;
+ 
++#ifdef LLAMA_MFLASHKV_FILE
++    const char * kv_file_ssd_env = getenv("LLAMA_KV_FILE_SSD");
++    const bool kv_file_ssd = kv_file_ssd_env != nullptr && kv_file_ssd_env[0] != '\0' &&
++            strcmp(kv_file_ssd_env, "0") != 0;
++#endif
++
+     llama_begin_dflash_capture_batch(&lctx, (int32_t) n_tokens_all, true);
+ 
+     GGML_ASSERT((!batch_all.token && batch_all.embd) || (batch_all.token && !batch_all.embd)); // NOLINT
+@@ -8750,6 +8799,14 @@ static int llama_decode_internal(
+ 
+         n_outputs_prev += lctx.n_outputs;
+         n_outputs_prev_embd += (has_mtp && embd) ? embd->ne[1] : lctx.n_outputs;
++#ifdef LLAMA_MFLASHKV_FILE
++        if (kv_file_ssd) {
++            llama_synchronize(&lctx);
++            for (auto * buf : kv_self.bufs) {
++                llama_mflashkv_file_evict(buf);
++            }
++        }
++#endif
+         cur_token += n_tokens;
+         if (reset_previous) {
+             // The graph was built with a position-zero state reset. Reusing it at later
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index b9d0ec49..fd670ff0 100644
 --- a/tests/CMakeLists.txt
@@ -414,10 +479,10 @@ index b9d0ec49..fd670ff0 100644
  target_link_libraries(test-tokenizer-0 PRIVATE common)
 diff --git a/tests/test-mflashkv-file.cpp b/tests/test-mflashkv-file.cpp
 new file mode 100644
-index 00000000..ab770a6e
+index 00000000..01720466
 --- /dev/null
 +++ b/tests/test-mflashkv-file.cpp
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,128 @@
 +#include "../src/llama-mflashkv-file.h"
 +
 +#include "ggml-alloc.h"
@@ -524,6 +589,13 @@ index 00000000..ab770a6e
 +    CHECK(read_exact(fd, from_file.data(), from_file.size()));
 +    CHECK(close(fd) == 0);
 +    CHECK(from_file == input);
++
++    // The SSD mode flushes and evicts the mapping. Data must survive the
++    // eviction and be readable again through the same tensor pointers.
++    CHECK(llama_mflashkv_file_evict(buffer));
++    std::fill(output.begin(), output.end(), 0);
++    ggml_backend_tensor_get(k, output.data(), 0, output.size());
++    CHECK(input == output);
 +
 +    // Explicit clears retain the normal CPU-buffer semantics.
 +    ggml_backend_buffer_clear(buffer, 0);

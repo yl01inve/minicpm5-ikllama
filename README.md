@@ -85,12 +85,15 @@ taskset -c 0-39 ./build/bin/llama-server \
 
 ### MFlashKV 適配：一般檔案-backed KV（選配）
 
-第二個 patch `ikllama-mflashkv-file-20261212.patch` 引入 MFlashKV 的 4 KiB block 佈局，但**不使用 block device**。純 CPU KV buffer 可改由一般檔案的共享 `mmap` 承載，attention、K/V 量化型別與 cell 管理完全不變，由 OS page cache 與換頁機制處理實際 I/O。
+第二個 patch `ikllama-mflashkv-file-20261212.patch` 引入 MFlashKV 的 4 KiB block 佈局，但**不使用 block device**。純 CPU KV buffer 可改由一般檔案的共享 `mmap` 承載，attention、K/V 量化型別與 cell 管理完全不變。預設模式由 OS page cache 處理 I/O；若檔案在 RAM 內，就會是 cache 命中，不是純 SSD I/O。
 
 ```bash
 # oneclick 預設編入支援，但必須指定 KV_FILE 才會在執行期啟用
 KV_FILE="$PWD/data/kv/minicpm5" CTX=32768 ./oneclick.sh serve
 KV_FILE="$PWD/data/kv/bench" ./oneclick.sh bench
+
+# 強制真的走 SSD：每個 ubatch 後 flush + evict page cache（很慢）
+KV_FILE="$PWD/data/kv/bench" KV_SSD=1 ./oneclick.sh bench
 
 # 不編入此功能，也不需要 clone MFlashKV
 MFLASHKV_FILE=0 ./oneclick.sh build
@@ -99,8 +102,9 @@ MFLASHKV_FILE=0 ./oneclick.sh build
 - `KV_FILE` 是前綴；程式用 `mkstemp` 建立 `<prefix>.XXXXXX` 全零一般檔（支援 sparse 的檔案系統上初始為稀疏），每個 KV tensor 的起始位址及 buffer 容量均以 4 KiB 對齊。正常釋放時會刪除自己的暫存檔；異常終止後可清理該前綴留下的檔案。
 - **不會開啟或寫入任何 block device（包含 NVMe、loop device），也不會載入 MFlashKV target/kernel module，不需要 CUDA、Hopper、DOCA 或 root。**
 - 只支援 CPU-only inference（KV 未 offload 到 GPU）。這是針對本 repo 純 CPU 路徑的 file backend，不是上游 MFlashKV 的 GPU→NVMe 直接 I/O 資料路徑。
-- 檔案大小約等於完整 KV cache，會隨實際寫入占用空間；請確認所在檔案系統容量。它可減少常駐匿名 RAM 需求，但超出 RAM 後速度取決於儲存與 page cache，**不保證加速**。
-- `test-mflashkv-file` 驗證一般檔、tensor/buffer 的 4 KiB 對齊、tensor set/get、映射內容落入檔案、clear 與清理。
+- 檔案大小約等於完整 KV cache（16K 約 238 MiB、64K 約 952 MiB），會隨實際寫入占用空間；請確認所在檔案系統容量。它可減少常駐匿名 RAM 需求，但超出 RAM 後速度取決於儲存與 page cache，**不保證加速**。
+- `KV_SSD=1`（等同 `LLAMA_KV_FILE_SSD=1`）會在每個 ubatch 後對 KV 檔 `msync` 並 evict page cache，讓下一個 ubatch 真正從 SSD 讀回；這會非常慢，適合驗證 SSD 路徑，不適合一般推理。
+- `test-mflashkv-file` 驗證一般檔、tensor/buffer 的 4 KiB 對齊、tensor set/get、映射內容落入檔案、SSD eviction 後資料仍可讀、clear 與清理。
 
 ### 16K benchmark：MFlashKV file-backed vs RAM KV（r=3）
 
@@ -110,7 +114,7 @@ MFLASHKV_FILE=0 ./oneclick.sh build
 | tg128@pp16256（總 ctx=16384） | 40.98 ± 1.07 t/s | 39.83 ± 0.80 t/s | -2.8% |
 | tg128@pp16384（總 ctx=16512） | 40.99 ± 0.47 t/s | 40.23 ± 0.58 t/s | -1.9% |
 
-> 上述差異都在誤差範圍內，沒有可靠增益。先前單次跑出的 115.60/281.02 組合受當時系統負載影響，不具參考性。
+> 上述差異都在誤差範圍內，沒有可靠增益；此表是預設 page-cache 模式，不是 `KV_SSD=1` 的純 SSD 模式。先前單次跑出的 115.60/281.02 組合受當時系統負載影響，不具參考性。
 
 設定：MiniCPM5-15B-A2.5B IQ4_KS_R16、CPU t40、ub4096、KV q8_0、FA on、no-mmap、r=3、無 warmup。
 
@@ -159,6 +163,7 @@ REPO_DIR=/path/to/ik_llama.cpp ./oneclick.sh all  # reuse 既有 checkout
 THREADS=40 CPUSET=0-39 UBATCH=4096 JOBS=60 ./oneclick.sh build
 PREBUILT_GGUF=/path/to/xxx.gguf ./oneclick.sh model   # 跳過下載與量化
 KV_FILE=/fast-file-system/kv/mcp5 CTX=32768 ./oneclick.sh serve  # 一般檔案-backed KV
+KV_FILE=/fast-file-system/kv/mcp5 KV_SSD=1 ./oneclick.sh bench   # 每次 ubatch 都強制走 SSD
 MFLASHKV_FILE=0 ./oneclick.sh build                    # 完全停用 MFlashKV 適配
 ```
 

@@ -11,6 +11,7 @@
 #
 # 可用環境變數覆蓋：REPO_DIR PORT CTX UBATCH THREADS CPUSET JOBS MODEL_DIR PREBUILT_GGUF
 # MFlashKV 檔案後端：MFLASHKV_FILE=1（建置預設）、KV_FILE=/path/to/kv-prefix（執行期選用）
+# KV_SSD=1：每次 ubatch 後 flush+evict page cache，強制 KV 讀寫真的走 SSD（很慢）
 set -euo pipefail
 
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +25,7 @@ MFLASHKV_DIR="${MFLASHKV_DIR:-$PKG_DIR/MFlashKV}"
 MFLASHKV_REPO_URL="${MFLASHKV_REPO_URL:-https://github.com/MiniMax-AI/MFlashKV.git}"
 MFLASHKV_COMMIT="${MFLASHKV_COMMIT:-bb41d635687cb3e2e5ae3ab09d13bcba4e5e1ae8}"
 KV_FILE="${KV_FILE:-}"
+KV_SSD="${KV_SSD:-0}"
 
 MODEL_DIR="${MODEL_DIR:-$PKG_DIR/models}"
 MODEL_NAME="MiniCPM5-15B-A2.5B-IQ4_KS_R16-IMX"
@@ -45,6 +47,10 @@ LOG_DIR="$PKG_DIR/logs"
 case "$MFLASHKV_FILE" in
   0|1) ;;
   *) echo "ERROR: MFLASHKV_FILE must be 0 or 1"; exit 1 ;;
+esac
+case "$KV_SSD" in
+  0|1) ;;
+  *) echo "ERROR: KV_SSD must be 0 or 1"; exit 1 ;;
 esac
 
 say() { printf '\n=== %s ===\n' "$*"; }
@@ -167,6 +173,11 @@ step_serve() {
     [ "$MFLASHKV_FILE" = 1 ] || { echo "ERROR: KV_FILE requires MFLASHKV_FILE=1 at build time"; exit 1; }
     mkdir -p "$(dirname "$KV_FILE")"
     kv_file_env=("LLAMA_KV_FILE=$KV_FILE")
+    if [ "$KV_SSD" = 1 ]; then
+      kv_file_env+=("LLAMA_KV_FILE_SSD=1")
+    fi
+  elif [ "$KV_SSD" = 1 ]; then
+    echo "ERROR: KV_SSD=1 requires KV_FILE"; exit 1
   fi
   env GGML_NUMA_INTERLEAVE=1 GGML_TINY_REPLICA=1 "${kv_file_env[@]}" \
   taskset -c "$CPUSET" ./build/bin/llama-server \
@@ -205,6 +216,11 @@ step_bench() {
     [ "$MFLASHKV_FILE" = 1 ] || { echo "ERROR: KV_FILE requires MFLASHKV_FILE=1 at build time"; exit 1; }
     mkdir -p "$(dirname "$KV_FILE")"
     kv_file_env=("LLAMA_KV_FILE=$KV_FILE")
+    if [ "$KV_SSD" = 1 ]; then
+      kv_file_env+=("LLAMA_KV_FILE_SSD=1")
+    fi
+  elif [ "$KV_SSD" = 1 ]; then
+    echo "ERROR: KV_SSD=1 requires KV_FILE"; exit 1
   fi
   env GGML_NUMA_INTERLEAVE=1 GGML_TINY_REPLICA=1 "${kv_file_env[@]}" \
   taskset -c "$CPUSET" ./build/bin/llama-bench \

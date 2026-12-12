@@ -1,0 +1,13 @@
+# SSD I/O evidence: KV file on nvme0n1, model on nvme2n1
+# command: LLAMA_KV_FILE=/tmp/opencode/kvssdio/kv LLAMA_KV_FILE_SSD=1 llama-bench ... -p 2048 -n 4 -r 1 --no-warmup
+
+nvme0n1 before: 223218982 7195550765 294936552 8352441874
+nvme2n1 before: 569069756 19747100986 25565050 4181639544
+| model                          |       size |     params | backend    | threads | n_ubatch | type_k | type_v | mmap |          test |              t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -------: | -----: | -----: | ---: | ------------: | ---------------: |
+| minicpm5_moe 15B.A2.5B IQ4_KS_R16 - 4.25 bpw |   7.59 GiB |    15.00 B | CPU        |      40 |     4096 |   q8_0 |   q8_0 |    0 |        pp2048 |    339.34 ± 0.00 |
+| minicpm5_moe 15B.A2.5B IQ4_KS_R16 - 4.25 bpw |   7.59 GiB |    15.00 B | CPU        |      40 |     4096 |   q8_0 |   q8_0 |    0 |           tg4 |      1.08 ± 0.00 |
+
+build: 40d4ad0b (5411)
+nvme0n1 after:  223219142 7195573629 294937581 8352555474
+nvme2n1 after:  569069756 19747100986 25565068 4181639888

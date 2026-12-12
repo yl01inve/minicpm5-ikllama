@@ -118,6 +118,16 @@ MFLASHKV_FILE=0 ./oneclick.sh build
 
 設定：MiniCPM5-15B-A2.5B IQ4_KS_R16、CPU t40、ub4096、KV q8_0、FA on、no-mmap、r=3、無 warmup。
 
+### 強制 SSD 模式：prefill/decode（16K，r=1）
+
+| 模式 | pp16384 | tg32 |
+|---|---:|---:|
+| RAM KV | 294.10 t/s | 37.52 t/s |
+| 檔案 page-cache | 288.30 t/s（-2.0%） | 47.19 t/s（單次雜訊） |
+| 強制 SSD `KV_SSD=1` | 270.73 t/s（-7.9%） | 15.78 t/s（-57.9%） |
+
+完整原始輸出、NVMe I/O 統計與重現指令見 `results/2026-12-12-kv-ssd/`。單次 decode 抖動較大；穩定 page-cache 數據以上方 r=3 為準。
+
 ## 比較數據（基準機實測）
 
 ### 速度：原始碼 vs 補丁（r=5，t40、ub4096、KV q8_0、fa、no-mmap）

@@ -14,6 +14,7 @@
 | 指令集 | AVX512F / AVX512_VBMI / AVX512_VNNI / AVX512_BF16、AMX |
 | NUMA | node0: CPU `0-19,40-59`；node1: `20-39,60-79` |
 | 記憶體 | 約 251 GiB、無 GPU（純 CPU 推理） |
+| 儲存 | 4× Intel SSDPE2KX020T8 1.8TB NVMe SSD（共約 7.2 TB；工作區在 `nvme2n1p1`、ext4、1.2 TB 已用／約 611 GiB 可用，65%） |
 | 頻率政策 | `powersave` governor（HWP EPP=performance），max 3.3 GHz |
 | 特殊限制 | 容器禁用 mbind/numactl 記憶體策略 → 以 first-touch 交錯繞過 |
 

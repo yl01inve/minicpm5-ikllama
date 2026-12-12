@@ -102,15 +102,17 @@ MFLASHKV_FILE=0 ./oneclick.sh build
 - 檔案大小約等於完整 KV cache，會隨實際寫入占用空間；請確認所在檔案系統容量。它可減少常駐匿名 RAM 需求，但超出 RAM 後速度取決於儲存與 page cache，**不保證加速**。
 - `test-mflashkv-file` 驗證一般檔、tensor/buffer 的 4 KiB 對齊、tensor set/get、映射內容落入檔案、clear 與清理。
 
-### 16K benchmark：MFlashKV file-backed vs RAM KV（單次）
+### 16K benchmark：MFlashKV file-backed vs RAM KV（r=3）
 
 | 測試 | RAM KV | MFlashKV file | delta |
 |---|---:|---:|---:|
-| pp16384 | 115.60 t/s | 281.02 t/s | **+143.0%** |
-| tg128@pp16256（總 ctx=16384） | 36.36 t/s | 39.38 t/s | **+8.3%** |
-| tg128@pp16384（總 ctx=16512） | 39.68 t/s | 40.29 t/s | **+1.5%** |
+| pp16384 | 286.25 ± 9.05 t/s | 281.59 ± 16.10 t/s | -1.6% |
+| tg128@pp16256（總 ctx=16384） | 40.98 ± 1.07 t/s | 39.83 ± 0.80 t/s | -2.8% |
+| tg128@pp16384（總 ctx=16512） | 40.99 ± 0.47 t/s | 40.23 ± 0.58 t/s | -1.9% |
 
-設定：MiniCPM5-15B-A2.5B IQ4_KS_R16、CPU t40、ub4096、KV q8_0、FA on、no-mmap、單次測試。
+> 上述差異都在誤差範圍內，沒有可靠增益。先前單次跑出的 115.60/281.02 組合受當時系統負載影響，不具參考性。
+
+設定：MiniCPM5-15B-A2.5B IQ4_KS_R16、CPU t40、ub4096、KV q8_0、FA on、no-mmap、r=3、無 warmup。
 
 ## 比較數據（基準機實測）
 
